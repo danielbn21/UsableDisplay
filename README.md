@@ -33,6 +33,7 @@ macOS has no built-in underscan for HDMI displays, and a black bar drawn on top 
 - A **lock** that decides what you set and what the app calculates: the borders, the aspect ratio, or the screen size (a diagonal such as 24″ or 40″).
 - Aspect ratios: match your screen, 16:9, 16:10, 4:3, 21:9 or any custom ratio, with the screen aligned to the corner you choose.
 - A live preview of the panel, the virtual screen and the resulting borders.
+- **Ambient light** around the usable screen, in two parts you control separately: a **stroke** (a border of any thickness, in physical pixels) and a **fill** (everything outside the stroke). Each can be black, a fixed color, or follow the colors at the edges of the screen like the LED strips on some TVs, with smooth blending around the corners. Each part has its own fade, so the stroke can blend into the fill.
 - HiDPI (2×) or 1× virtual screen, and 30, 60 or 120 Hz refresh.
 - Live summary of the resulting virtual resolution and position.
 - Menu bar app with Enable/Disable, Re-apply and Launch at Login.
@@ -87,6 +88,37 @@ In the **Aspect ratio** and **Size** locks you also choose what the screen is al
 | **Real panel diagonal** | Actual size of your screen in inches. Used for the inch conversion. |
 | **HiDPI (2×)** | Sharper UI that looks half the pixel size. Turn it off for small emulated sizes, where a HiDPI UI looks very large. |
 | **Refresh rate** | Refresh rate of the virtual screen. |
+
+### Ambient
+
+The **Ambient** page lights up the area around the usable screen. It has two parts, which you set separately, and a preview at the top.
+
+**Stroke** (the band around the screen)
+
+| Setting | Meaning |
+|---|---|
+| **Thickness** | Extra border in physical pixels (0 = no stroke). It sits inside the borders you set on *Size & Borders*, so a dead-pixel strip stays black, and it makes the virtual screen that much smaller on every side. |
+| **Color** | *Black*, *Fixed color*, or *Match screen*. |
+| **Brightness** | Scales the stroke brightness in *Match screen* mode (text field and slider). |
+| **Fade into fill** | Pixels, counted inward from the stroke's outer edge, over which the stroke fades out into the fill (at most the thickness). 0 = sharp edge. |
+
+**Fill** (everything outside the stroke)
+
+| Setting | Meaning |
+|---|---|
+| **Color** | *Black*, *Fixed color*, or *Match screen*. |
+| **Brightness** | Scales the fill brightness in *Match screen* mode. |
+| **Fade in from stroke** | Pixels, counted outward from the stroke's outer edge, over which the fill blends in, as far as there is room. 0 = sharp edge. Needs a stroke. |
+| **Keep my dead-pixel borders black** | On (default): the fill stops at the borders you set on *Size & Borders*, so dead pixels stay black. Off: the fill covers them too. |
+
+**Match screen** (shown when stroke or fill uses it, shared by both)
+
+| Setting | Meaning |
+|---|---|
+| **Segments** | How many color segments run along the top and bottom (the sides get a proportional number). |
+| **Smoothness** | How slowly the colors change (higher = calmer). |
+
+*Match screen* takes the average color of the screen next to the border, segment by segment, and blends smoothly between segments and around the corners. It reads the same screen capture the app already makes (sampled about 15 times a second, using a sparse grid of pixels), so it needs no extra permission and adds very little load.
 
 **Example (LG C1 48″, 16 px dead strip at the top):** choose the **Aspect ratio** lock with "Match panel", set Top to 16 and leave the other borders at 0. This gives a virtual screen of 3810×2144, aligned to the top left (the spare 30 px of width stays on the right).
 

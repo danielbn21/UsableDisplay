@@ -28,6 +28,22 @@ struct Config: Codable, Equatable {
     var autoStartOnLaunch = true
     var confineMouse = true     // keep the pointer on the virtual screen (stops it escaping onto the black border)
     var debugStage = 4          // 1...4: stop setup early to find a problem step; 4 = full
+    var extraBorder = 0         // ambient border thickness in physical panel pixels, drawn around the usable screen (0 = none)
+    var ambientMode = "off"     // color of that border: off (black) | fixed | average (follows the screen edges)
+    var ambientR = 1.0          // fixed color (sRGB, 0...1)
+    var ambientG = 1.0
+    var ambientB = 1.0
+    var ambientZones = 8        // average mode: color zones along the long edges
+    var ambientSmooth = 0.7     // average mode: 0 = instant, towards 1 = slow, smooth changes
+    var ambientBrightness = 1.0 // average mode: scales the stroke brightness
+    var strokeFade = 0          // stroke: px (inside its outer edge) over which it fades into the fill
+    var fillMode = "off"        // color of the area outside the stroke: off (black) | fixed | average (follows the screen edges)
+    var fillR = 0.15            // fixed fill color (sRGB, 0...1)
+    var fillG = 0.15
+    var fillB = 0.15
+    var fillBrightness = 1.0    // average mode: scales the fill brightness
+    var fillFade = 0            // fill: px (outside the stroke's edge) over which the fill blends in
+    var fillKeepBorders = true  // keep the dead-pixel borders set on Size & Borders black (the fill stops at them)
 
     /// Decodes saved settings, filling keys added by newer versions with defaults and converting
     /// settings saved before the lock model existed, so an app update never wipes the user's settings.
@@ -88,6 +104,14 @@ struct Geometry {
     var x: Int, y: Int          // offset of the virtual screen from the panel's top-left
     var note: String? = nil     // a warning about the current settings, if any
     var adjustment: String? = nil   // something the app changed automatically (shown as information, not a warning)
+    var band = 0                    // ambient border thickness in px
+    var safeL = 0, safeT = 0, safeR = 0, safeB = 0   // the borders the user set: the ambient border never paints inside these
+
+    // The ambient border: the virtual screen grown by `band` px, kept out of the user's own (dead pixel) borders
+    var bandX0: Int { max(x - band, safeL) }
+    var bandX1: Int { min(x + vw + band, pw - safeR) }
+    var bandY0: Int { max(y - band, safeT) }
+    var bandY1: Int { min(y + vh + band, ph - safeB) }
 
     // The black borders that result (what you actually get)
     var borderTop: Int { y }
@@ -100,12 +124,39 @@ struct Geometry {
     var centerOffsetY: Int { y + vh / 2 - ph / 2 }
 }
 
+extension Geometry {
+    /// The area the fill may cover (panel pixels, origin top left): the whole panel, or only what lies
+    /// inside the borders the user set (so a dead-pixel strip stays black).
+    func fillArea(keepBorders: Bool) -> (x0: Int, y0: Int, x1: Int, y1: Int) {
+        guard keepBorders else { return (0, 0, pw, ph) }
+        return (min(safeL, x), min(safeT, y), max(pw - safeR, x + vw), max(ph - safeB, y + vh))
+    }
+
+    /// How far the stroke's fade can reach beyond the stroke on each side: `fillFade`, limited by the fill area.
+    func fadeReach(_ fillFade: Int, keepBorders: Bool) -> (l: Int, r: Int, t: Int, b: Int) {
+        let f = fillArea(keepBorders: keepBorders), ff = max(fillFade, 0)
+        return (min(ff, max(bandX0 - f.x0, 0)), min(ff, max(f.x1 - bandX1, 0)),
+                min(ff, max(bandY0 - f.y0, 0)), min(ff, max(f.y1 - bandY1, 0)))
+    }
+
+    /// The largest fill fade that has any room to show (0 when there is no stroke).
+    func maxFillFade(keepBorders: Bool) -> Int {
+        guard band > 0 else { return 0 }
+        let r = fadeReach(Int.max, keepBorders: keepBorders)
+        return max(r.l, r.r, r.t, r.b)
+    }
+}
+
 /// Works out the virtual screen from the settings.
 ///  - borders: the four borders define the screen; aspect ratio and size follow.
 ///  - aspect:  the borders define an area; the largest screen of the chosen ratio is placed in it, against the anchor corner or centered.
 ///  - size:    size (diagonal) and ratio are fixed; the two borders next to the anchor corner position the screen
 ///             (with center, the four borders define an area and the screen is centered in it).
-func geometry(_ c: Config, panelW pw: Int, panelH ph: Int) -> Geometry {
+func geometry(_ user: Config, panelW pw: Int, panelH ph: Int) -> Geometry {
+    // The ambient border sits between the user's borders and the screen, so every border grows by its thickness.
+    let band = min(max(user.extraBorder, 0), 1000)
+    var c = user
+    c.top += band; c.bottom += band; c.left += band; c.right += band
     let minSide = 64
     let isCenter = c.anchor == "center"
     let anchorLeft = isCenter || c.anchor == "topLeft" || c.anchor == "bottomLeft"   // (the Borders lock treats center as top left)
@@ -162,7 +213,15 @@ func geometry(_ c: Config, panelW pw: Int, panelH ph: Int) -> Geometry {
         x = (pw - w) / 2
         adjustment = "Left and right were both 0, so 1 px was added on each side (macOS will not create a virtual display as wide as the whole panel)."
     }
-    return Geometry(pw: pw, ph: ph, vw: w, vh: h, x: x, y: y, note: note, adjustment: adjustment)
+    var geo = Geometry(pw: pw, ph: ph, vw: w, vh: h, x: x, y: y, note: note, adjustment: adjustment)
+    geo.band = band
+    // In the size lock with a corner anchor only the two borders next to that corner are real inputs.
+    let sizeFixed = c.lockMode == "size" && !isCenter
+    geo.safeL = (sizeFixed && !anchorLeft) ? 0 : max(user.left, 0)
+    geo.safeR = (sizeFixed && anchorLeft) ? 0 : max(user.right, 0)
+    geo.safeT = (sizeFixed && !anchorTop) ? 0 : max(user.top, 0)
+    geo.safeB = (sizeFixed && anchorTop) ? 0 : max(user.bottom, 0)
+    return geo
 }
 
 func equivalentInches(_ c: Config, _ g: Geometry) -> Double {
@@ -242,11 +301,279 @@ func displayLabel(_ s: NSScreen) -> String {
     return "\(s.localizedName)  (\(w)×\(h))"
 }
 
+// MARK: - Ambient border
+
+/// Edge colors measured from the captured screen: one color per zone, in the direction of each edge
+/// (top and bottom left to right, left and right top to bottom).
+struct AmbientRing {
+    var top: [SIMD3<Float>] = [], bottom: [SIMD3<Float>] = []
+    var left: [SIMD3<Float>] = [], right: [SIMD3<Float>] = []
+}
+
+/// For each side: how far (in points) from the screen's edge the stroke stays fully opaque.
+/// Beyond that it fades out, reaching clear at the far edge of its frame.
+struct AmbientFade {
+    var left: CGFloat, right: CGFloat, top: CGFloat, bottom: CGFloat
+}
+
+/// A frame around the screen, made of four edge strips and four corner squares between an outer and an inner
+/// rectangle. The corner colors are blended from the two zones next to them, and every edge strip starts and
+/// ends on its corner colors, so the pieces meet without a visible seam.
+/// Main thread only. Geometry is in the overlay view's coordinates (points, origin bottom left).
+final class AmbientFrame {
+    let layer: CALayer
+    private let edges: [CAGradientLayer]    // top, bottom, left, right
+    private let corners: [CALayer]          // top left, top right, bottom left, bottom right
+
+    private static func quiet(_ l: CALayer) {
+        l.actions = ["contents": NSNull(), "bounds": NSNull(), "position": NSNull(), "frame": NSNull(),
+                     "colors": NSNull(), "locations": NSNull(), "hidden": NSNull(), "backgroundColor": NSNull()]
+    }
+
+    /// Alpha ramp across a piece: opaque up to `keep` points from the screen, clear at `total` (its far edge).
+    /// `side` is 0 top, 1 bottom, 2 left, 3 right (the direction away from the screen).
+    private static func ramp(keep: CGFloat, total: CGFloat, side: Int, size: CGSize) -> CALayer? {
+        guard total > 0.5, keep < total - 0.01 else { return nil }
+        let m = CAGradientLayer()
+        quiet(m)
+        m.frame = CGRect(origin: .zero, size: size)
+        m.colors = [CGColor(gray: 1, alpha: 1), CGColor(gray: 1, alpha: 1), CGColor(gray: 1, alpha: 0)]
+        m.locations = [NSNumber(value: 0.0), NSNumber(value: Double(max(keep, 0) / total)), NSNumber(value: 1.0)]
+        switch side {
+        case 0:  m.startPoint = CGPoint(x: 0.5, y: 0); m.endPoint = CGPoint(x: 0.5, y: 1)
+        case 1:  m.startPoint = CGPoint(x: 0.5, y: 1); m.endPoint = CGPoint(x: 0.5, y: 0)
+        case 2:  m.startPoint = CGPoint(x: 1, y: 0.5); m.endPoint = CGPoint(x: 0, y: 0.5)
+        default: m.startPoint = CGPoint(x: 0, y: 0.5); m.endPoint = CGPoint(x: 1, y: 0.5)
+        }
+        return m
+    }
+
+    init(outer: CGRect, inner: CGRect, fade: AmbientFade?) {
+        let l = max(inner.minX - outer.minX, 0), r = max(outer.maxX - inner.maxX, 0)
+        let b = max(inner.minY - outer.minY, 0), t = max(outer.maxY - inner.maxY, 0)
+        let thick: [CGFloat] = [t, b, l, r]                                   // top, bottom, left, right
+        let keeps: [CGFloat] = fade.map { [$0.top, $0.bottom, $0.left, $0.right] } ?? thick
+        let edgeFrames: [CGRect] = [
+            CGRect(x: inner.minX, y: inner.maxY, width: inner.width, height: t),     // top
+            CGRect(x: inner.minX, y: outer.minY, width: inner.width, height: b),     // bottom
+            CGRect(x: outer.minX, y: inner.minY, width: l, height: inner.height),    // left
+            CGRect(x: inner.maxX, y: inner.minY, width: r, height: inner.height)     // right
+        ]
+        let cornerFrames: [CGRect] = [
+            CGRect(x: outer.minX, y: inner.maxY, width: l, height: t),               // top left
+            CGRect(x: inner.maxX, y: inner.maxY, width: r, height: t),               // top right
+            CGRect(x: outer.minX, y: outer.minY, width: l, height: b),               // bottom left
+            CGRect(x: inner.maxX, y: outer.minY, width: r, height: b)                // bottom right
+        ]
+        let container = CALayer()
+        var madeEdges: [CAGradientLayer] = []
+        for i in 0..<4 {
+            let e = CAGradientLayer()
+            AmbientFrame.quiet(e)
+            e.frame = edgeFrames[i]
+            e.isHidden = edgeFrames[i].width <= 0.5 || edgeFrames[i].height <= 0.5
+            if i < 2 { e.startPoint = CGPoint(x: 0, y: 0.5); e.endPoint = CGPoint(x: 1, y: 0.5) }   // left to right
+            else { e.startPoint = CGPoint(x: 0.5, y: 1); e.endPoint = CGPoint(x: 0.5, y: 0) }       // top to bottom
+            e.mask = AmbientFrame.ramp(keep: keeps[i], total: thick[i], side: i, size: edgeFrames[i].size)
+            container.addSublayer(e)
+            madeEdges.append(e)
+        }
+        var madeCorners: [CALayer] = []
+        for i in 0..<4 {
+            let cf = cornerFrames[i]
+            let horizontal = i % 2 == 0 ? 2 : 3      // left or right
+            let vertical = i < 2 ? 0 : 1             // top or bottom
+            let holder = CALayer()
+            AmbientFrame.quiet(holder)
+            holder.frame = cf
+            holder.isHidden = cf.width <= 0.5 || cf.height <= 0.5
+            let c = CALayer()
+            AmbientFrame.quiet(c)
+            c.frame = CGRect(origin: .zero, size: cf.size)
+            // a corner fades in both directions; the two ramps multiply
+            c.mask = AmbientFrame.ramp(keep: keeps[horizontal], total: thick[horizontal], side: horizontal, size: cf.size)
+            holder.mask = AmbientFrame.ramp(keep: keeps[vertical], total: thick[vertical], side: vertical, size: cf.size)
+            holder.addSublayer(c)
+            container.addSublayer(holder)
+            madeCorners.append(c)
+        }
+        layer = container
+        edges = madeEdges
+        corners = madeCorners
+    }
+
+    func setSolid(_ c: CGColor) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for e in edges { e.colors = [c, c]; e.locations = nil }
+        for k in corners { k.backgroundColor = c }
+        CATransaction.commit()
+    }
+
+    /// Colors the frame from the measured zones. `brightness` scales them.
+    func setRing(_ ring: AmbientRing, brightness: Float) {
+        guard !ring.top.isEmpty, !ring.bottom.isEmpty, !ring.left.isEmpty, !ring.right.isEmpty else { return }
+        func cg(_ c: SIMD3<Float>) -> CGColor {
+            let v = c * brightness
+            return CGColor(srgbRed: CGFloat(v.x), green: CGFloat(v.y), blue: CGFloat(v.z), alpha: 1)
+        }
+        // each corner is the average of the two zones that meet there
+        let tl = (ring.top[0] + ring.left[0]) / 2
+        let tr = (ring.top[ring.top.count - 1] + ring.right[0]) / 2
+        let bl = (ring.bottom[0] + ring.left[ring.left.count - 1]) / 2
+        let br = (ring.bottom[ring.bottom.count - 1] + ring.right[ring.right.count - 1]) / 2
+        // corner color, then one color per zone (each at the middle of its zone), then the other corner color
+        func strip(_ a: SIMD3<Float>, _ zones: [SIMD3<Float>], _ z: SIMD3<Float>) -> (colors: [CGColor], locations: [NSNumber]) {
+            let n = zones.count
+            var cols: [CGColor] = [cg(a)]
+            var loc: [NSNumber] = [NSNumber(value: 0.0)]
+            for i in 0..<n {
+                cols.append(cg(zones[i]))
+                loc.append(NSNumber(value: (Double(i) + 0.5) / Double(n)))
+            }
+            cols.append(cg(z))
+            loc.append(NSNumber(value: 1.0))
+            return (cols, loc)
+        }
+        let strips = [strip(tl, ring.top, tr), strip(bl, ring.bottom, br),
+                      strip(tl, ring.left, bl), strip(tr, ring.right, br)]
+        let cornerColors = [cg(tl), cg(tr), cg(bl), cg(br)]
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for i in 0..<4 {
+            edges[i].colors = strips[i].colors
+            edges[i].locations = strips[i].locations
+            corners[i].backgroundColor = cornerColors[i]
+        }
+        CATransaction.commit()
+    }
+}
+
+/// The ambient light around the screen: a fill (everything outside the stroke) under a stroke (the band around
+/// the screen). The stroke can fade out towards its outer edge, over the fill. Either part can be black, a fixed
+/// color, or follow the colors at the screen's edges.
+/// Main thread only.
+final class AmbientBorder {
+    let layer = CALayer()
+    private var stroke: AmbientFrame?
+    private var fill: AmbientFrame?
+    private let strokeAverage: Bool, fillAverage: Bool
+    private let strokeBrightness: Float, fillBrightness: Float
+
+    /// True when something follows the screen, so the capture has to be sampled.
+    var needsSampler: Bool { strokeAverage || fillAverage }
+
+    private static func color(_ mode: String, _ r: Double, _ g: Double, _ b: Double) -> CGColor {
+        mode == "fixed" ? CGColor(srgbRed: CGFloat(r), green: CGFloat(g), blue: CGFloat(b), alpha: 1)
+                        : CGColor(gray: 0, alpha: 1)
+    }
+
+    /// `screen` is the virtual screen. `fillOuter` is the outer edge of the fill (nil = no colored fill),
+    /// `strokeOuter` the outer edge of the stroke including the reach of its fade (nil = no stroke).
+    init(cfg: Config, screen: CGRect, fillOuter: CGRect?, strokeOuter: CGRect?, fade: AmbientFade?) {
+        strokeAverage = strokeOuter != nil && cfg.ambientMode == "average"
+        fillAverage = fillOuter != nil && cfg.fillMode == "average"
+        strokeBrightness = Float(min(max(cfg.ambientBrightness, 0), 1))
+        fillBrightness = Float(min(max(cfg.fillBrightness, 0), 1))
+        if let o = fillOuter {
+            let f = AmbientFrame(outer: o, inner: screen, fade: nil)
+            f.setSolid(AmbientBorder.color(cfg.fillMode, cfg.fillR, cfg.fillG, cfg.fillB))
+            layer.addSublayer(f.layer)
+            fill = f
+        }
+        if let o = strokeOuter {
+            let s = AmbientFrame(outer: o, inner: screen, fade: fade)
+            s.setSolid(AmbientBorder.color(cfg.ambientMode, cfg.ambientR, cfg.ambientG, cfg.ambientB))
+            layer.addSublayer(s.layer)
+            stroke = s
+        }
+    }
+
+    func setRing(_ ring: AmbientRing) {
+        if fillAverage { fill?.setRing(ring, brightness: fillBrightness) }
+        if strokeAverage { stroke?.setRing(ring, brightness: strokeBrightness) }
+    }
+}
+
+/// Measures the average color along each edge of the captured screen (runs on the capture queue).
+/// Looks at a thin strip along each edge, split into zones, using a sparse grid of pixels, so it stays cheap.
+final class AmbientSampler {
+    weak var border: AmbientBorder?
+    private let zonesX: Int, zonesY: Int
+    private let smooth: Float
+    private var colors: [SIMD3<Float>] = []   // top zones, bottom zones, left zones, right zones (smoothed)
+    private var last: CFTimeInterval = 0
+    private let interval: CFTimeInterval = 1.0 / 15.0
+
+    init(cfg: Config, screenW: Int, screenH: Int) {
+        let zx = min(max(cfg.ambientZones, 1), 64)
+        zonesX = zx
+        zonesY = min(max(Int((Double(zx) * Double(screenH) / Double(max(screenW, 1))).rounded()), 2), 64)
+        smooth = Float(min(max(cfg.ambientSmooth, 0), 0.95))
+    }
+
+    func process(_ pb: CVPixelBuffer) {
+        let now = CACurrentMediaTime()
+        guard now - last >= interval else { return }
+        last = now
+        CVPixelBufferLockBaseAddress(pb, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(pb) else { return }
+        let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+        guard w > 8, h > 8 else { return }
+        let bpr = CVPixelBufferGetBytesPerRow(pb)
+        let px = base.assumingMemoryBound(to: UInt8.self)   // BGRA, row 0 is the top of the screen
+        let depth = max(min(w, h) / 8, 8)                    // how far in from the edge to look
+
+        func average(_ x0: Int, _ x1: Int, _ y0: Int, _ y1: Int) -> SIMD3<Float> {
+            let sx = max((x1 - x0) / 12, 1), sy = max((y1 - y0) / 12, 1)
+            var sum = SIMD3<Float>(0, 0, 0), n: Float = 0
+            var y = y0
+            while y < y1 {
+                let row = px + y * bpr
+                var x = x0
+                while x < x1 {
+                    let q = row + x * 4
+                    sum += SIMD3<Float>(Float(q[2]), Float(q[1]), Float(q[0]))
+                    n += 1
+                    x += sx
+                }
+                y += sy
+            }
+            return n > 0 ? sum / (n * 255) : SIMD3<Float>(0, 0, 0)
+        }
+
+        var target: [SIMD3<Float>] = []
+        for i in 0..<zonesX { target.append(average(i * w / zonesX, (i + 1) * w / zonesX, 0, depth)) }          // top
+        for i in 0..<zonesX { target.append(average(i * w / zonesX, (i + 1) * w / zonesX, h - depth, h)) }      // bottom
+        for i in 0..<zonesY { target.append(average(0, depth, i * h / zonesY, (i + 1) * h / zonesY)) }          // left
+        for i in 0..<zonesY { target.append(average(w - depth, w, i * h / zonesY, (i + 1) * h / zonesY)) }      // right
+
+        if colors.count != target.count { colors = target }
+        else { for i in 0..<target.count { colors[i] = colors[i] * smooth + target[i] * (1 - smooth) } }
+
+        // hand the raw (smoothed) colors over; stroke and fill each apply their own brightness
+        let ring = AmbientRing(top: Array(colors[0..<zonesX]),
+                               bottom: Array(colors[zonesX..<2 * zonesX]),
+                               left: Array(colors[2 * zonesX..<2 * zonesX + zonesY]),
+                               right: Array(colors[2 * zonesX + zonesY..<2 * zonesX + 2 * zonesY]))
+        DispatchQueue.main.async { [weak self] in
+            self?.border?.setRing(ring)
+        }
+    }
+}
+
 // MARK: - Frame sink (ScreenCaptureKit -> CALayer)
 
 final class FrameSink: NSObject, SCStreamOutput {
     weak var layer: CALayer?
     private var held: CVPixelBuffer?   // main thread only; keeps the shown frame's buffer alive
+    private let lock = NSLock()
+    private var _ambient: AmbientSampler?
+    var ambient: AmbientSampler? {     // set on the main thread, read on the capture queue
+        get { lock.lock(); defer { lock.unlock() }; return _ambient }
+        set { lock.lock(); _ambient = newValue; lock.unlock() }
+    }
     func stream(_ stream: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, sb.isValid,
               let atts = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
@@ -254,6 +581,7 @@ final class FrameSink: NSObject, SCStreamOutput {
               SCFrameStatus(rawValue: raw) == .complete,
               let pb = CMSampleBufferGetImageBuffer(sb),
               let surf = CVPixelBufferGetIOSurface(pb)?.takeUnretainedValue() else { return }
+        ambient?.process(pb)
         DispatchQueue.main.async { [weak self] in
             guard let self, let layer = self.layer else { return }
             // Core Animation cross-fades `contents` changes by default (the "ghost").
@@ -334,6 +662,7 @@ final class Controller {
     private var stream: SCStream?
     private var window: NSWindow?
     private let sink = FrameSink()
+    private var ambientBorder: AmbientBorder?
 
     func start(userInitiated: Bool = true) {
         if userInitiated { scheduledToken += 1; pendingAuto = false }   // cancels any pending automatic start
@@ -445,8 +774,10 @@ final class Controller {
         setStatus(autoRestart ? "Waiting for the display to return…" : "Stopped")
         if let s = stream { Task { try? await s.stopCapture() } }
         stream = nil
+        sink.ambient = nil
         window?.orderOut(nil)
         window = nil
+        ambientBorder = nil
         vdisplay = nil   // releasing destroys the virtual display
     }
 
@@ -649,6 +980,46 @@ final class Controller {
         layer.magnificationFilter = .nearest
         layer.minificationFilter = .nearest
         layer.backgroundColor = NSColor.black.cgColor
+        // Ambient light, drawn under the screen content: a fill outside the stroke, and the stroke around the screen
+        sink.ambient = nil
+        ambientBorder = nil
+        let strokeOn = g.band > 0 && g.bandX1 > g.bandX0 && g.bandY1 > g.bandY0
+        let fillOn = cfg.fillMode != "off"
+        if strokeOn || fillOn {
+            // panel pixels (origin top left) to the overlay view's points (origin bottom left)
+            func rect(_ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int) -> CGRect {
+                CGRect(x: CGFloat(x0) / scale, y: CGFloat(ph - y1) / scale,
+                       width: CGFloat(x1 - x0) / scale, height: CGFloat(y1 - y0) / scale)
+            }
+            let fa = g.fillArea(keepBorders: cfg.fillKeepBorders)
+            var strokeRect: CGRect? = nil
+            var fade: AmbientFade? = nil
+            if strokeOn {
+                let sf = max(cfg.strokeFade, 0), ff = max(cfg.fillFade, 0)
+                // stroke thickness on each side
+                let tl = max(g.x - g.bandX0, 0), tr = max(g.bandX1 - (g.x + g.vw), 0)
+                let tt = max(g.y - g.bandY0, 0), tb = max(g.bandY1 - (g.y + g.vh), 0)
+                // the fade reaches into the fill, as far as the fill area allows
+                let reach = g.fadeReach(ff, keepBorders: cfg.fillKeepBorders)
+                strokeRect = rect(g.bandX0 - reach.l, g.bandY0 - reach.t, g.bandX1 + reach.r, g.bandY1 + reach.b)
+                if sf > 0 || ff > 0 {
+                    fade = AmbientFade(left: CGFloat(tl - min(sf, tl)) / scale,
+                                       right: CGFloat(tr - min(sf, tr)) / scale,
+                                       top: CGFloat(tt - min(sf, tt)) / scale,
+                                       bottom: CGFloat(tb - min(sf, tb)) / scale)
+                }
+            }
+            let border = AmbientBorder(cfg: cfg, screen: layer.frame,
+                                       fillOuter: fillOn ? rect(fa.x0, fa.y0, fa.x1, fa.y1) : nil,
+                                       strokeOuter: strokeRect, fade: fade)
+            view.layer?.addSublayer(border.layer)
+            ambientBorder = border          // keep it alive; the sampler only holds it weakly
+            if border.needsSampler {
+                let sampler = AmbientSampler(cfg: cfg, screenW: g.vw, screenH: g.vh)
+                sampler.border = border
+                sink.ambient = sampler          // takes effect once capture starts
+            }
+        }
         view.layer?.addSublayer(layer)
         win.contentView = view
         win.setFrame(screen.frame, display: true)
@@ -699,12 +1070,13 @@ final class Controller {
 // MARK: - Settings UI
 
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case display, size, virtual, startup, troubleshooting
+    case display, size, ambient, virtual, startup, troubleshooting
     var id: String { rawValue }
     var title: String {
         switch self {
         case .display: return "Display"
         case .size: return "Size & Borders"
+        case .ambient: return "Ambient"
         case .virtual: return "Virtual Screen"
         case .startup: return "Startup"
         case .troubleshooting: return "Troubleshooting"
@@ -714,6 +1086,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         switch self {
         case .display: return "display"
         case .size: return "arrow.up.left.and.arrow.down.right"
+        case .ambient: return "sparkles"
         case .virtual: return "rectangle.on.rectangle"
         case .startup: return "power"
         case .troubleshooting: return "wrench.and.screwdriver"
@@ -723,6 +1096,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         switch self {
         case .display: return .blue
         case .size: return .orange
+        case .ambient: return .pink
         case .virtual: return .teal
         case .startup: return .green
         case .troubleshooting: return .gray
@@ -743,13 +1117,30 @@ struct SidebarIcon: View {
 }
 
 /// Mini picture of the panel: black = panel, blue = the virtual screen, numbers = resulting black borders.
+/// With ambient light it also shows the fill (outside area), the stroke (around the screen) and the fade between them.
 struct ScreenDiagram: View {
     let g: Geometry
     let lock: String
     let anchor: String
+    var ambientMode = "off"
+    var ambientColor = Color.white
+    var fillMode = "off"
+    var fillColor = Color.gray
+    var keepBorders = true
+    var strokeFade = 0
+    var fillFade = 0
 
     func label(_ v: Int) -> some View {
         Text("\(v) px").font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+    }
+
+    /// "Match screen" is drawn as a rainbow.
+    func paint(_ mode: String, _ color: Color, off: AnyShapeStyle) -> AnyShapeStyle {
+        switch mode {
+        case "fixed": return AnyShapeStyle(color)
+        case "average": return AnyShapeStyle(LinearGradient(colors: [.red, .yellow, .green, .cyan, .blue, .purple], startPoint: .leading, endPoint: .trailing))
+        default: return off
+        }
     }
 
     var body: some View {
@@ -769,6 +1160,36 @@ struct ScreenDiagram: View {
                     .frame(width: panelW, height: panelH)
                     .overlay(Rectangle().stroke(Color.secondary.opacity(0.7), lineWidth: 1))
                     .position(x: ox + panelW / 2, y: oy + panelH / 2)
+                if fillMode != "off" {
+                    let f = g.fillArea(keepBorders: keepBorders)
+                    Rectangle()
+                        .fill(paint(fillMode, fillColor, off: AnyShapeStyle(Color.black)))
+                        .frame(width: max(CGFloat(f.x1 - f.x0) * scale, 1), height: max(CGFloat(f.y1 - f.y0) * scale, 1))
+                        .position(x: ox + CGFloat(f.x0 + f.x1) * scale / 2, y: oy + CGFloat(f.y0 + f.y1) * scale / 2)
+                }
+                if g.band > 0 {
+                    // the stroke, drawn out to where its fade ends, and softened with a blurred mask
+                    let reach = g.fadeReach(fillFade, keepBorders: keepBorders)
+                    let sf = CGFloat(min(max(strokeFade, 0), g.band))
+                    let x0 = CGFloat(g.bandX0 - reach.l), x1 = CGFloat(g.bandX1 + reach.r)
+                    let y0 = CGFloat(g.bandY0 - reach.t), y1 = CGFloat(g.bandY1 + reach.b)
+                    let mx0 = CGFloat(g.bandX0) - (CGFloat(reach.l) - sf) / 2
+                    let mx1 = CGFloat(g.bandX1) + (CGFloat(reach.r) - sf) / 2
+                    let my0 = CGFloat(g.bandY0) - (CGFloat(reach.t) - sf) / 2
+                    let my1 = CGFloat(g.bandY1) + (CGFloat(reach.b) - sf) / 2
+                    let widest = CGFloat(max(reach.l, reach.r, reach.t, reach.b))
+                    let soft = (sf + widest) / 4 * scale
+                    Rectangle()
+                        .fill(paint(ambientMode, ambientColor, off: AnyShapeStyle(Color.gray.opacity(0.45))))
+                        .frame(width: max((x1 - x0) * scale, 1), height: max((y1 - y0) * scale, 1))
+                        .position(x: ox + (x0 + x1) * scale / 2, y: oy + (y0 + y1) * scale / 2)
+                        .mask {
+                            Rectangle()
+                                .frame(width: max((mx1 - mx0) * scale, 1), height: max((my1 - my0) * scale, 1))
+                                .position(x: ox + (mx0 + mx1) * scale / 2, y: oy + (my0 + my1) * scale / 2)
+                                .blur(radius: soft)
+                        }
+                }
                 Rectangle().fill(Color.accentColor.opacity(0.35))
                     .frame(width: rw, height: rh)
                     .overlay(Rectangle().stroke(Color.accentColor, lineWidth: 1.5))
@@ -860,6 +1281,7 @@ struct SettingsView: View {
         Refresh rate:     \(refreshText(i))
         HiDPI:            \(s.cfg.hiDPI ? "on, UI looks like \(g.vw / 2) × \(g.vh / 2)" : "off")
         Equivalent size:  ≈ \(String(format: "%.1f", i.inches)) inch
+        Ambient border:   \(ambientSummary)
         """
     }
 
@@ -924,6 +1346,7 @@ struct SettingsView: View {
         switch p {
         case .display: displayPage
         case .size: sizePage
+        case .ambient: ambientPage
         case .virtual: virtualPage
         case .startup: startupPage
         case .troubleshooting: troubleshootingPage
@@ -976,7 +1399,11 @@ struct SettingsView: View {
     @ViewBuilder var sizePage: some View {
         Section {
             if let i = info {
-                ScreenDiagram(g: i.g, lock: s.cfg.lockMode, anchor: s.cfg.anchor)
+                ScreenDiagram(g: i.g, lock: s.cfg.lockMode, anchor: s.cfg.anchor,
+                              ambientMode: s.cfg.ambientMode, ambientColor: ambientColorBinding.wrappedValue,
+                              fillMode: s.cfg.fillMode, fillColor: fillColorBinding.wrappedValue,
+                              keepBorders: s.cfg.fillKeepBorders,
+                              strokeFade: s.cfg.strokeFade, fillFade: s.cfg.fillFade)
                     .frame(height: 170)
                 if let n = i.g.note {
                     Label(n, systemImage: "exclamationmark.triangle.fill")
@@ -1128,6 +1555,146 @@ struct SettingsView: View {
                     .frame(width: 72, alignment: .trailing)
             }
             Text("px").foregroundStyle(.secondary)
+        }
+    }
+
+    // MARK: Ambient
+
+    var ambientSummary: String {
+        let c = s.cfg
+        func how(_ mode: String) -> String {
+            mode == "fixed" ? "fixed color" : (mode == "average" ? "follows the screen" : "black")
+        }
+        var stroke = "stroke off"
+        if c.extraBorder > 0 {
+            stroke = "stroke \(c.extraBorder) px, \(how(c.ambientMode))"
+            if c.strokeFade > 0 { stroke += ", fade \(c.strokeFade) px" }
+        }
+        var fill = "fill black"
+        if c.fillMode != "off" {
+            fill = "fill \(how(c.fillMode))"
+            if c.fillFade > 0 { fill += ", fade \(c.fillFade) px" }
+        }
+        var text = stroke + "  ·  " + fill
+        let follows = (c.extraBorder > 0 && c.ambientMode == "average") || c.fillMode == "average"
+        if follows { text += "  ·  \(c.ambientZones) segments" }
+        return text
+    }
+
+    var ambientColorBinding: Binding<Color> {
+        Binding(
+            get: { Color(.sRGB, red: s.cfg.ambientR, green: s.cfg.ambientG, blue: s.cfg.ambientB, opacity: 1) },
+            set: { c in
+                let ns = NSColor(c).usingColorSpace(.sRGB) ?? .white
+                s.cfg.ambientR = Double(ns.redComponent)
+                s.cfg.ambientG = Double(ns.greenComponent)
+                s.cfg.ambientB = Double(ns.blueComponent)
+            })
+    }
+
+    var fillColorBinding: Binding<Color> {
+        Binding(
+            get: { Color(.sRGB, red: s.cfg.fillR, green: s.cfg.fillG, blue: s.cfg.fillB, opacity: 1) },
+            set: { c in
+                let ns = NSColor(c).usingColorSpace(.sRGB) ?? .gray
+                s.cfg.fillR = Double(ns.redComponent)
+                s.cfg.fillG = Double(ns.greenComponent)
+                s.cfg.fillB = Double(ns.blueComponent)
+            })
+    }
+
+    func clamped(_ v: Binding<Int>, _ range: ClosedRange<Int>) -> Binding<Int> {
+        Binding(get: { v.wrappedValue }, set: { v.wrappedValue = min(max($0, range.lowerBound), range.upperBound) })
+    }
+
+    /// A pixel field with a slider underneath. `upper` is the largest value that has any effect.
+    @ViewBuilder func fadeRow(_ title: String, _ v: Binding<Int>, upper: Int) -> some View {
+        intRow(title, clamped(v, 0...1000), unit: "px")
+        Slider(value: Binding(get: { Double(min(max(v.wrappedValue, 0), max(upper, 1))) },
+                              set: { v.wrappedValue = Int($0.rounded()) }),
+               in: 0...Double(max(upper, 1)), step: 1)
+            .disabled(upper <= 0)
+    }
+
+    /// A percent field with a slider underneath (stored as 0.1 ... 1).
+    @ViewBuilder func percentRow(_ title: String, _ v: Binding<Double>) -> some View {
+        intRow(title, Binding(get: { Int((v.wrappedValue * 100).rounded()) },
+                              set: { v.wrappedValue = Double(min(max($0, 10), 100)) / 100 }), unit: "%")
+        Slider(value: v, in: 0.1...1)
+    }
+
+    var fillFadeMax: Int {
+        guard let g = info?.g else { return 0 }
+        return g.maxFillFade(keepBorders: s.cfg.fillKeepBorders)
+    }
+
+    @ViewBuilder var ambientPage: some View {
+        Section {
+            if let i = info {
+                ScreenDiagram(g: i.g, lock: s.cfg.lockMode, anchor: s.cfg.anchor,
+                              ambientMode: s.cfg.ambientMode, ambientColor: ambientColorBinding.wrappedValue,
+                              fillMode: s.cfg.fillMode, fillColor: fillColorBinding.wrappedValue,
+                              keepBorders: s.cfg.fillKeepBorders,
+                              strokeFade: s.cfg.strokeFade, fillFade: s.cfg.fillFade)
+                    .frame(height: 170)
+            }
+        } header: { Text("Preview") }
+          footer: { Text("Match screen is shown as a rainbow, and fades are approximate. Press Apply to see the real result.") }
+
+        Section {
+            intRow("Thickness", clamped($s.cfg.extraBorder, 0...1000), unit: "px")
+            Picker("Color", selection: $s.cfg.ambientMode) {
+                Text("Black").tag("off")
+                Text("Fixed color").tag("fixed")
+                Text("Match screen").tag("average")
+            }
+            .pickerStyle(.segmented)
+            if s.cfg.ambientMode == "fixed" {
+                ColorPicker("Stroke color", selection: ambientColorBinding, supportsOpacity: false)
+            }
+            if s.cfg.ambientMode == "average" {
+                percentRow("Brightness", $s.cfg.ambientBrightness)
+            }
+            fadeRow("Fade into fill", $s.cfg.strokeFade, upper: s.cfg.extraBorder)
+        } header: { Text("Stroke") }
+          footer: {
+            Text("The stroke is a border of this many physical pixels around the usable screen, inside the borders you set on Size & Borders (so your dead-pixel strip always stays black). The screen gets this much smaller on every side. 0 turns the stroke off. The fade makes the outer part of the stroke blend into the fill over this many pixels (at most the thickness). 0 keeps a sharp edge.")
+        }
+
+        Section {
+            Picker("Color", selection: $s.cfg.fillMode) {
+                Text("Black").tag("off")
+                Text("Fixed color").tag("fixed")
+                Text("Match screen").tag("average")
+            }
+            .pickerStyle(.segmented)
+            if s.cfg.fillMode == "fixed" {
+                ColorPicker("Fill color", selection: fillColorBinding, supportsOpacity: false)
+            }
+            if s.cfg.fillMode == "average" {
+                percentRow("Brightness", $s.cfg.fillBrightness)
+            }
+            fadeRow("Fade in from stroke", $s.cfg.fillFade, upper: fillFadeMax)
+            Toggle("Keep my dead-pixel borders black", isOn: $s.cfg.fillKeepBorders)
+        } header: { Text("Fill") }
+          footer: {
+            Text("The fill is everything outside the stroke. The fade lets the fill start this many pixels out from the stroke's edge, as far as there is room (a fade needs a stroke, and the fill's room ends at your dead-pixel borders if they are kept black). Turn the switch off to let the fill cover the borders you set on Size & Borders as well.")
+        }
+
+        if s.cfg.ambientMode == "average" || s.cfg.fillMode == "average" {
+            Section {
+                LabeledContent("Segments") {
+                    Stepper(value: clamped($s.cfg.ambientZones, 2...24), in: 2...24) {
+                        Text("\(s.cfg.ambientZones) along the top and bottom").monospacedDigit()
+                    }
+                }
+                LabeledContent("Smoothness") {
+                    Slider(value: $s.cfg.ambientSmooth, in: 0...0.95).frame(width: 180)
+                }
+            } header: { Text("Match screen") }
+              footer: {
+                Text("Like the LED strips behind some TVs: the light takes the average color of the screen next to it, segment by segment, and blends smoothly between segments and around the corners. Segments and smoothness are shared by stroke and fill. It uses the same screen capture as the app already does, so no extra permission is needed.")
+            }
         }
     }
 
