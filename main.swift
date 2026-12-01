@@ -43,6 +43,8 @@ struct Config: Codable, Equatable {
     var fillB = 0.15
     var fillBrightness = 1.0    // average mode: scales the fill brightness
     var fillFade = 0            // fill: px (outside the stroke's edge) over which the fill blends in
+    var pauseWhenLocked = true  // remove the virtual screen while the lock screen is showing (it cannot be captured)
+    var unlockDelay = 2         // seconds to wait after unlocking before rebuilding the virtual screen
     var fillKeepBorders = true  // keep the dead-pixel borders set on Size & Borders black (the fill stops at them)
 
     /// Decodes saved settings, filling keys added by newer versions with defaults and converting
@@ -606,6 +608,8 @@ final class Controller {
     private(set) var asleep = false
     private(set) var established = false   // true only while the virtual screen is fully up and running
     private var restartAfterWake = false
+    private var restartAfterUnlock = false
+    private(set) var screenLocked = false
     private var pendingAuto = false
     private var scheduledToken = 0
     private var userInitiated = true
@@ -702,6 +706,12 @@ final class Controller {
             @MainActor func giveUp(_ why: String) { pendingAuto = false; setStatus(why) }
             let cfg = Settings.shared.cfg
             guard cfg.enabled else { return giveUp("Disabled") }
+            if cfg.pauseWhenLocked && Controller.sessionIsLocked() {
+                // The lock screen is showing: it can't be captured, so wait for the unlock instead.
+                screenLocked = true
+                restartAfterUnlock = true
+                return giveUp("Waiting for you to unlock")
+            }
             if autostartBlocked {
                 return giveUp("Not started: the last start failed or was interrupted. Choose Re-apply to try again.")
             }
@@ -717,6 +727,32 @@ final class Controller {
         asleep = true
         stop()                       // tear everything down before the displays go away
         setStatus("Paused while the Mac sleeps")
+    }
+
+    /// True while the login/lock screen owns the console session (or another user is switched in).
+    static func sessionIsLocked() -> Bool {
+        guard let d = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        if (d["CGSSessionScreenIsLocked"] as? Bool) == true { return true }
+        if let onConsole = d["kCGSSessionOnConsoleKey"] as? Bool, !onConsole { return true }
+        return false
+    }
+
+    func screenDidLock() {
+        guard Settings.shared.cfg.pauseWhenLocked, !screenLocked else { return }
+        screenLocked = true
+        restartAfterUnlock = restartAfterUnlock || running || wantsAutoRestart || pendingAuto
+        scheduledToken += 1
+        pendingAuto = false
+        stop()      // lets the lock screen appear on the real panel instead of the hidden virtual screen
+        if restartAfterUnlock { setStatus("Paused while the screen is locked") }
+    }
+
+    func screenDidUnlock() {
+        guard screenLocked else { return }
+        screenLocked = false
+        guard restartAfterUnlock, !asleep else { return }
+        restartAfterUnlock = false
+        scheduleAutoStart(after: Double(Settings.shared.cfg.unlockDelay))
     }
 
     func systemDidWake(delay: Double) {
@@ -1718,6 +1754,8 @@ struct SettingsView: View {
             Toggle("Start automatically when the app launches", isOn: $s.cfg.autoStartOnLaunch)
             intRow("Delay after login", $s.cfg.loginDelay, unit: "sec")
             intRow("Delay after wake", $s.cfg.startDelay, unit: "sec")
+            Toggle("Pause while the screen is locked", isOn: $s.cfg.pauseWhenLocked)
+            intRow("Delay after unlock", $s.cfg.unlockDelay, unit: "sec")
         } footer: {
             Text("The delays give the display time to settle before the virtual screen is built. If your screen goes green at login, increase the login delay or turn off automatic start and use Re-apply from the menu.")
         }
@@ -1790,6 +1828,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { Controller.shared.systemDidWake(delay: Double(Settings.shared.cfg.startDelay)) }
+        }
+        let dnc = DistributedNotificationCenter.default()
+        dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { Controller.shared.screenDidLock() }
+        }
+        dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { Controller.shared.screenDidUnlock() }
         }
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                object: nil, queue: .main) { [weak self] _ in
@@ -1867,7 +1912,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let w = DispatchWorkItem {
             Task { @MainActor in
                 let cfg = Settings.shared.cfg
-                guard cfg.enabled, !Controller.shared.asleep else { return }
+                guard cfg.enabled, !Controller.shared.asleep, !Controller.shared.screenLocked else { return }
                 let present = pickPhysical(cfg) != nil
                 if present && !Controller.shared.running && Controller.shared.wantsAutoRestart { Controller.shared.scheduleAutoStart(after: 3) }
                 else if !present && Controller.shared.running && Controller.shared.established { Controller.shared.stop(autoRestart: true) }
