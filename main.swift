@@ -596,6 +596,15 @@ final class FrameSink: NSObject, SCStreamOutput {
     }
 }
 
+/// Receives the "stream stopped" callback from ScreenCaptureKit. Without a delegate the app
+/// never learns that macOS killed the stream, and the overlay freezes on its last frame.
+final class StreamWatcher: NSObject, SCStreamDelegate {
+    var onStop: ((SCStream, Error) -> Void)?
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        DispatchQueue.main.async { [weak self] in self?.onStop?(stream, error) }
+    }
+}
+
 // MARK: - Controller
 
 @MainActor
@@ -664,6 +673,10 @@ final class Controller {
     private var generation = 0
     private var vdisplay: CGVirtualDisplay?
     private var stream: SCStream?
+    private let watcher = StreamWatcher()
+    private struct CaptureSpec { let displayID: CGDirectDisplayID; let w: Int; let h: Int; let refresh: Int }
+    private var captureSpec: CaptureSpec?
+    private var streamDeaths: [Date] = []
     private var window: NSWindow?
     private let sink = FrameSink()
     private var ambientBorder: AmbientBorder?
@@ -808,7 +821,8 @@ final class Controller {
         running = false
         wantsAutoRestart = autoRestart
         setStatus(autoRestart ? "Waiting for the display to return…" : "Stopped")
-        if let s = stream { Task { try? await s.stopCapture() } }
+        captureSpec = nil
+        if let s = stream { stream = nil; Task { try? await s.stopCapture() } }
         stream = nil
         sink.ambient = nil
         window?.orderOut(nil)
@@ -830,6 +844,96 @@ final class Controller {
         a.informativeText = "\(msg)\nRequested: \(lastAttempt)\n\nCheck that the display is connected and showing a picture, or try a different border size or aspect ratio in Settings, then press Apply. The app will not retry on its own."
         NSApp.activate(ignoringOtherApps: true)
         a.runModal()
+    }
+
+    // MARK: Capture stream (created, and re-created if macOS stops it)
+
+    private struct CaptureError: LocalizedError {
+        let errorDescription: String?
+    }
+
+    /// Builds and starts a stream for the (already existing) virtual display.
+    /// Does not touch the virtual display, the layout or the overlay.
+    private func makeStream(_ spec: CaptureSpec, targetTries: Int = 20) async throws -> SCStream {
+        var target: SCDisplay?
+        for _ in 0..<targetTries {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+            target = content.displays.first { $0.displayID == spec.displayID }
+            if target != nil { break }
+            try? await Task.sleep(nanoseconds: 200_000_000)
+        }
+        guard let d = target else { throw CaptureError(errorDescription: "capture target not found") }
+        let sc = SCStreamConfiguration()
+        sc.width = spec.w
+        sc.height = spec.h
+        sc.pixelFormat = kCVPixelFormatType_32BGRA
+        sc.showsCursor = true
+        sc.queueDepth = 5
+        sc.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(spec.refresh))
+        let st = SCStream(filter: SCContentFilter(display: d, excludingWindows: []), configuration: sc, delegate: watcher)
+        try st.addStreamOutput(sink, type: .screen, sampleHandlerQueue: DispatchQueue(label: "usabledisplay.capture"))
+        try await st.startCapture()
+        return st
+    }
+
+    /// How long the app tries to bring the picture back before it gives up and switches itself off.
+    private let resumeDeadline: Double = 2.0   // seconds
+
+    /// macOS stopped the capture stream (for example SCStreamError -3821). Only the stream is
+    /// restarted: the virtual display, the display layout and the black overlay stay as they are,
+    /// so the picture freezes for a moment and then carries on. If that has not worked within
+    /// `resumeDeadline` seconds, the app disables itself completely so the plain HDMI output returns.
+    private func streamDied(_ s: SCStream, _ error: Error) {
+        guard s === stream, running, established else { return }   // ignore streams we stopped ourselves
+        log("capture stream stopped by the system: \(error)")
+        stream = nil
+        setStatus("Capture interrupted, resuming…")
+        let gen = generation
+        let now = Date()
+        streamDeaths = streamDeaths.filter { now.timeIntervalSince($0) < 600 } + [now]
+        if streamDeaths.count > 6 {
+            log("capture stopped \(streamDeaths.count) times in 10 minutes")
+            return disableAfterCaptureLoss(gen: gen)
+        }
+        Task { await resumeCapture(gen: gen) }
+        Task {   // deadline: if the stream is still missing after 2 s, switch everything off
+            try? await Task.sleep(nanoseconds: UInt64(resumeDeadline * 1_000_000_000))
+            guard gen == generation, running, stream == nil else { return }
+            log("capture not back after \(resumeDeadline) s")
+            disableAfterCaptureLoss(gen: gen)
+        }
+    }
+
+    private func resumeCapture(gen: Int) async {
+        guard let spec = captureSpec else { return }
+        var attempt = 0
+        var delayMs: UInt64 = 200
+        while gen == generation, running, stream == nil {
+            try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+            guard gen == generation, running, stream == nil else { return }   // stopped, rebuilt or deadline hit
+            attempt += 1
+            do {
+                let st = try await makeStream(spec, targetTries: 2)
+                guard gen == generation, running, stream == nil else { try? await st.stopCapture(); return }
+                stream = st
+                setStatus(runNote.isEmpty ? "Running" : "Running (\(runNote))")
+                log("capture resumed (attempt \(attempt))")
+                return
+            } catch {
+                log("capture resume attempt \(attempt) failed: \(error)")
+                delayMs = 300
+            }
+        }
+    }
+
+    /// Full shutdown: removes the overlay and the virtual display and restores the saved display
+    /// layout, so the monitor shows the normal HDMI desktop again. Stays off until you choose Re-apply.
+    private func disableAfterCaptureLoss(gen: Int) {
+        guard gen == generation else { return }
+        stop()
+        CGRestorePermanentDisplayConfiguration()
+        setStatus("Capture lost, app switched off. Choose Re-apply to turn it back on")
+        log("disabled after capture loss")
     }
 
     private var runNote = ""
@@ -1067,26 +1171,12 @@ final class Controller {
 
         // 5. Capture the virtual display
         do {
-            var target: SCDisplay?
-            for _ in 0..<20 {
-                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-                target = content.displays.first { $0.displayID == vd.displayID }
-                if target != nil { break }
-                try? await Task.sleep(nanoseconds: 200_000_000)
-            }
-            guard gen == generation, let d = target else { return fail("capture target not found", gen: gen) }
-            let sc = SCStreamConfiguration()
-            sc.width = g.vw
-            sc.height = g.vh
-            sc.pixelFormat = kCVPixelFormatType_32BGRA
-            sc.showsCursor = true
-            sc.queueDepth = 5
-            sc.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(cfg.refresh))
-            let st = SCStream(filter: SCContentFilter(display: d, excludingWindows: []), configuration: sc, delegate: nil)
-            try st.addStreamOutput(sink, type: .screen, sampleHandlerQueue: DispatchQueue(label: "usabledisplay.capture"))
-            try await st.startCapture()
+            let spec = CaptureSpec(displayID: vd.displayID, w: g.vw, h: g.vh, refresh: cfg.refresh)
+            watcher.onStop = { [weak self] s, e in Task { @MainActor in self?.streamDied(s, e) } }
+            let st = try await makeStream(spec)
             if gen == generation {
                 stream = st
+                captureSpec = spec
                 established = true
                 if cfg.confineMouse { startCursorGuard() }
                 if (userInitiated || cfg.refW == 0) && (cfg.refW != pw || cfg.refH != ph) {
