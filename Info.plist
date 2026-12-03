@@ -10,6 +10,14 @@
   <key>CFBundleShortVersionString</key><string>1.0</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleURLName</key><string>com.local.usabledisplay.control</string>
+      <key>CFBundleURLSchemes</key>
+      <array><string>usabledisplay</string></array>
+    </dict>
+  </array>
   <key>NSScreenCaptureUsageDescription</key>
   <string>UsableDisplay captures its own virtual screen to show it on your physical display.</string>
 </dict>

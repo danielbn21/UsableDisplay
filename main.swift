@@ -46,6 +46,7 @@ struct Config: Codable, Equatable {
     var pauseWhenLocked = true  // remove the virtual screen while the lock screen is showing (it cannot be captured)
     var unlockDelay = 2         // seconds to wait after unlocking before rebuilding the virtual screen
     var fillKeepBorders = true  // keep the dead-pixel borders set on Size & Borders black (the fill stops at them)
+    var allowURLCommands = false // let usabledisplay:// links (enable, disable, toggle, reapply, settings) control the app
 
     /// Decodes saved settings, filling keys added by newer versions with defaults and converting
     /// settings saved before the lock model existed, so an app update never wipes the user's settings.
@@ -614,6 +615,9 @@ final class Controller {
     private(set) var wantsAutoRestart = false   // true only after a display disconnect, never after a failure
     private(set) var status = "Stopped"
     var onStatusChange: (() -> Void)?
+    /// Called when a quiet start (relaunch or URL command) could not bring the virtual screen up.
+    var onNeedsAttention: (() -> Void)?
+    private var quiet = false   // true for a relaunch / URL start: no dialogs, hand over to Settings on trouble
     private(set) var asleep = false
     private(set) var established = false   // true only while the virtual screen is fully up and running
     private var restartAfterWake = false
@@ -681,16 +685,18 @@ final class Controller {
     private let sink = FrameSink()
     private var ambientBorder: AmbientBorder?
 
-    func start(userInitiated: Bool = true) {
+    func start(userInitiated: Bool = true, quiet: Bool = false) {
         if userInitiated { scheduledToken += 1; pendingAuto = false }   // cancels any pending automatic start
         self.userInitiated = userInitiated
+        self.quiet = quiet
         stop()
         let cfg = Settings.shared.cfg
         guard cfg.enabled else { return }
         if !CGPreflightScreenCaptureAccess() {
             CGRequestScreenCaptureAccess()
             setStatus("Needs Screen Recording permission")
-            if userInitiated {
+            if quiet { onNeedsAttention?() }
+            else if userInitiated {
                 let a = NSAlert()
                 a.messageText = "Screen Recording permission needed"
                 a.informativeText = "Enable UsableDisplay in System Settings > Privacy & Security > Screen & System Audio Recording, then choose 'Re-apply' from the menu bar icon."
@@ -704,6 +710,17 @@ final class Controller {
         generation += 1
         let gen = generation
         Task { await run(cfg, gen: gen) }
+    }
+
+    /// Makes sure the virtual screen is up. Used by relaunching the app and by URL commands.
+    /// Does nothing if it is already running or starting. Never shows a dialog: if the screen
+    /// can't be built, `onNeedsAttention` fires so the app can open Settings instead.
+    func ensureRunning() {
+        guard Settings.shared.cfg.enabled else { return }
+        if asleep { restartAfterWake = true; return }          // rebuilt by the wake handler
+        if screenLocked { restartAfterUnlock = true; return }  // rebuilt by the unlock handler
+        if running { return }
+        start(quiet: true)
     }
 
     /// Automatic start (login, wake, display reconnect): waits, checks the display is really there,
@@ -838,6 +855,7 @@ final class Controller {
         if soft { UserDefaults.standard.set(false, forKey: blockedKey) }   // nothing was changed, safe to try again later
         else { CGRestorePermanentDisplayConfiguration() }                  // undo any display layout change we made
         setStatus("Failed: \(msg)")
+        if quiet { onNeedsAttention?(); return }  // relaunch / URL command: no dialog, open Settings instead
         guard userInitiated else { return }       // never pop up a dialog during an automatic start
         let a = NSAlert()
         a.messageText = "Couldn't set up the virtual screen"
@@ -1006,7 +1024,7 @@ final class Controller {
         let puuid = panel.uuid
         let (pw, ph) = (panel.w, panel.h)
         // Settings were made for a particular panel resolution; don't build at a different one by surprise.
-        if userInitiated, cfg.refW > 0, (cfg.refW != pw || cfg.refH != ph) {
+        if userInitiated, !quiet, cfg.refW > 0, (cfg.refW != pw || cfg.refH != ph) {
             let a = NSAlert()
             a.messageText = "The display resolution has changed"
             a.informativeText = "The display is now \(pw)×\(ph), but your settings were made for \(cfg.refW)×\(cfg.refH). If the screen just flickered or went green, the HDMI connection may not have recovered (try unplugging and replugging the cable). Build the virtual screen anyway?"
@@ -1018,7 +1036,7 @@ final class Controller {
             }
             guard gen == generation else { return }
         }
-        if !userInitiated, cfg.refW > 0, (cfg.refW != pw || cfg.refH != ph) {
+        if (!userInitiated || quiet), cfg.refW > 0, (cfg.refW != pw || cfg.refH != ph) {
             return fail("the display is running at \(pw)×\(ph), but your settings were made for \(cfg.refW)×\(cfg.refH). Open Settings and press Apply to confirm.", gen: gen, soft: true)
         }
         let g = geometry(cfg, panelW: pw, panelH: ph)
@@ -1362,6 +1380,7 @@ struct SettingsView: View {
     var pending: Bool {
         var a = applied
         a.refW = s.cfg.refW; a.refH = s.cfg.refH; a.enabled = s.cfg.enabled   // changed by the app itself
+        a.allowURLCommands = s.cfg.allowURLCommands                         // takes effect immediately
         return a != s.cfg
     }
 
@@ -1849,6 +1868,13 @@ struct SettingsView: View {
         } footer: {
             Text("The delays give the display time to settle before the virtual screen is built. If your screen goes green at login, increase the login delay or turn off automatic start and use Re-apply from the menu.")
         }
+
+        Section {
+            Toggle("Allow URL commands", isOn: $s.cfg.allowURLCommands)
+        } header: { Text("Automation") }
+          footer: {
+            Text("Lets Shortcuts, Raycast, Alfred and similar tools control UsableDisplay with usabledisplay://enable, disable, toggle, reapply and settings, for example `open usabledisplay://toggle`. Off by default, because any app or web page can open these links while it is on. Opening the app again from Spotlight or Finder always makes sure the virtual screen is on, whatever this setting is.")
+        }
     }
 
     @ViewBuilder var troubleshootingPage: some View {
@@ -1911,6 +1937,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item.button?.image = NSImage(systemSymbolName: "rectangle.inset.filled", accessibilityDescription: "UsableDisplay")
         }
         Controller.shared.onStatusChange = { [weak self] in self?.buildMenu() }
+        Controller.shared.onNeedsAttention = { [weak self] in Task { @MainActor in self?.openSettings() } }
         buildMenu()
         let ws = NSWorkspace.shared.notificationCenter
         ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { _ in
@@ -1941,6 +1968,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ n: Notification) { Controller.shared.stop() }
+
+    // MARK: Control without the menu bar icon
+
+    /// Opening the app again (Spotlight, Finder, Launchpad, `open -a`) while it is already running
+    /// lands here. It makes sure the virtual screen is enabled and up, so a hidden menu bar icon
+    /// can never lock you out. If the screen can't be built, Settings opens instead.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        NSLog("UsableDisplay: reopened, making sure the virtual screen is on")
+        enableDisplay()
+        return false
+    }
+
+    func enableDisplay() {
+        Settings.shared.cfg.enabled = true
+        buildMenu()
+        Controller.shared.ensureRunning()
+    }
+
+    func disableDisplay() {
+        Settings.shared.cfg.enabled = false
+        buildMenu()
+        Controller.shared.stop()
+    }
+
+    /// usabledisplay://enable | disable | toggle | reapply | settings
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls where url.scheme?.lowercased() == "usabledisplay" { handleURL(url) }
+    }
+
+    func handleURL(_ url: URL) {
+        guard Settings.shared.cfg.allowURLCommands else {
+            NSLog("UsableDisplay: ignored \(url.absoluteString) because URL commands are turned off (Settings > Startup)")
+            NSSound.beep()
+            return
+        }
+        let command = (url.host ?? url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))).lowercased()
+        NSLog("UsableDisplay: URL command '\(command)'")
+        switch command {
+        case "enable":   enableDisplay()
+        case "disable":  disableDisplay()
+        case "toggle":
+            // On and up -> off. Anything else (off, failed, waiting) -> try to turn it on.
+            if Settings.shared.cfg.enabled && Controller.shared.running { disableDisplay() } else { enableDisplay() }
+        case "reapply":
+            Controller.shared.start(quiet: true)
+        case "settings": openSettings()
+        default:
+            NSLog("UsableDisplay: unknown URL command '\(command)'")
+            NSSound.beep()
+        }
+    }
 
     func buildMenu() {
         let m = NSMenu()
