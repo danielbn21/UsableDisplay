@@ -37,6 +37,7 @@ macOS has no built-in underscan for HDMI displays, and a black bar drawn on top 
 - HiDPI (2×) or 1× virtual screen, and 30, 60 or 120 Hz refresh.
 - Live summary of the resulting virtual resolution and position.
 - Menu bar app with Enable/Disable, Re-apply and Launch at Login.
+- Works even if the menu bar icon is hidden behind the dead pixels: open the app again to turn the virtual screen back on, or control it with `usabledisplay://` links.
 - Re-applies itself when the display disconnects and reconnects, for example after the TV is power-cycled.
 - Settings are saved between launches. Nothing is hard-coded to one monitor.
 
@@ -122,6 +123,24 @@ The **Ambient** page lights up the area around the usable screen. It has two par
 
 **Example (LG C1 48″, 16 px dead strip at the top):** choose the **Aspect ratio** lock with "Match panel", set Top to 16 and leave the other borders at 0. This gives a virtual screen of 3810×2144, aligned to the top left (the spare 30 px of width stays on the right).
 
+## Controlling the app without the menu bar icon
+
+If your dead pixels are at the top, the menu bar icon may sit behind them once the virtual screen is off. Two ways to get control back:
+
+**Open the app again.** Launch UsableDisplay from Spotlight, Finder or Launchpad while it is already running. It makes sure the virtual screen is enabled and running; if it already is, nothing happens. It never shows a dialog. If the virtual screen can't be built (missing Screen Recording permission, the display isn't ready, the resolution changed), **Settings** opens instead so you can see what is wrong and press **Apply**.
+
+**URL commands (optional).** Turn on **Allow URL commands** under *Settings → Startup → Automation*. It is off by default, because any app or web page can open these links while it is on. The app does nothing in the background for this: the link is delivered to it only when something opens it.
+
+| URL | Action |
+|---|---|
+| `usabledisplay://enable` | Turn the virtual screen on (no change if it is already on). |
+| `usabledisplay://disable` | Turn it off. |
+| `usabledisplay://toggle` | Off if it is running, otherwise on. |
+| `usabledisplay://reapply` | Rebuild it with the current settings (same as **Re-apply**, needs it enabled). |
+| `usabledisplay://settings` | Open Settings. |
+
+Any tool that can open a URL can use these, so you can bind them to the shortcut of your choice: Shortcuts ("Open URLs"), Raycast, Alfred, BetterTouchTool, Stream Deck, or in a terminal `open usabledisplay://toggle`. While the setting is off, links are ignored with a beep and a line in the log. Failures from a URL command open Settings instead of a dialog, like reopening the app.
+
 ## Known limitations
 
 - **Full-width screens.** macOS refuses to create a virtual display exactly as wide as the whole panel. When the left and right borders would both be 0, the app automatically leaves 1 px on each side (the Size & Borders page tells you when it does).
@@ -133,6 +152,7 @@ The **Ambient** page lights up the area around the usable screen. It has two par
 ## Troubleshooting
 
 - **Nothing happens, or the screen stays black.** Check the Screen Recording permission, then choose **Re-apply**. To see the app's log, run `log stream --predicate 'eventMessage CONTAINS "UsableDisplay"'`.
+- **A `usabledisplay://` link does nothing.** Check that *Allow URL commands* is on. If it still fails after a rebuild or after moving the app, open `UsableDisplay.app` once from its final location so macOS registers the link type.
 - **Stuck overlay.** Choose **Quit** from the menu bar icon, or run `pkill UsableDisplay`.
 - **Ghosting or double images on the TV.** Turn off motion processing on the TV (on LG OLED: TruMotion / Motion Eye Care and OLED Motion Pro), and use Game or PC mode.
 - **Green screen (or a nameless 1080p display afterwards) when the virtual screen is built.** Changing the display layout can make the HDMI link retrain, and a marginal link (for example 4K at 120 Hz over a long or non-certified cable) may fail to lock again. Set the display to **60 Hz** in System Settings → Displays before using the app, use a certified Ultra High Speed HDMI cable, and unplug and replug the cable to recover. The log (`log show --last 5m --predicate 'process == "UsableDisplay"'`) shows each stage.
